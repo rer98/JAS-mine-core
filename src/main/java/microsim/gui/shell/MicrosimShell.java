@@ -635,6 +635,7 @@ public class MicrosimShell extends JFrame {
                     Cursor.getPredefinedCursor(Cursor.WAIT_CURSOR));
 
             callerEngine.buildModels();
+            parameterFrames.forEach(ParameterFrame::lockFixedParameters);
             setBuiltButtonStatus();
 
             getContentPane().setCursor(

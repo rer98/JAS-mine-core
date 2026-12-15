@@ -6,13 +6,16 @@ import java.lang.annotation.Target;
 import java.lang.annotation.ElementType;
 
 /**
- * Annotates simulation-manager fields for display in the GUI. By default, a
- * parameter is available for editing at runtime. Set {@link #runtimeModifiable()}
- * to false to indicate that it should remain fixed after the model is built.
- * Was previously called ModelParmameter but the name was changed as it was
- * considered
- * misleading.
- * 
+ * Marks a simulation manager field for display in the parameter editor.
+ * Parameters are editable by default. The desktop GUI applies initial edits
+ * at Build. After a successful build, it disables controls for fields marked
+ * {@code runtimeModifiable = false} and skips those fields during Update
+ * Parameters. Restart allows initial values to be edited again.
+ * <p>
+ * Use this annotation in place of the deprecated {@link ModelParameter}.
+ * Fields annotated only with {@code @ModelParameter} remain editable.
+ * Other interfaces are responsible for enforcing the flag themselves.
+ *
  * @author ross richardson
  */
 @Retention(RetentionPolicy.RUNTIME)

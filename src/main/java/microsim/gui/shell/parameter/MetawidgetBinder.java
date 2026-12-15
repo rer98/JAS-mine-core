@@ -65,6 +65,9 @@ import org.metawidget.widgetprocessor.iface.WidgetProcessorException;
 public class MetawidgetBinder
         implements AdvancedWidgetProcessor<JComponent, SwingMetawidget>, BindingConverter {
 
+    // Each parameter frame owns its binder. Keep locks independent of widget state.
+    private final Set<String> lockedParameters = CollectionUtils.newHashSet();
+
     //
     // Constructor
     //
@@ -146,6 +149,9 @@ public class MetawidgetBinder
             }
 
             state.bindings.add(binding);
+            if (lockedParameters.contains(names)) {
+                componentToBind.setEnabled(false);
+            }
         } catch (Exception e) {
             throw WidgetProcessorException.newException(e);
         }
@@ -200,6 +206,18 @@ public class MetawidgetBinder
         }
     }
 
+    void lockParameter(SwingMetawidget metawidget, String name) {
+        lockedParameters.add(name);
+        State state = getState(metawidget);
+        if (state.bindings != null) {
+            for (SavedBinding binding : state.bindings) {
+                if (name.equals(binding.getNames())) {
+                    binding.getComponent().setEnabled(false);
+                }
+            }
+        }
+    }
+
     public void save(SwingMetawidget metawidget) {
 
         State state = getState(metawidget);
@@ -209,7 +227,7 @@ public class MetawidgetBinder
         if (state.bindings != null) {
             try {
                 for (SavedBinding binding : state.bindings) {
-                    if (!binding.isSettable()) {
+                    if (!binding.isSettable() || lockedParameters.contains(binding.getNames())) {
                         continue;
                     }
 

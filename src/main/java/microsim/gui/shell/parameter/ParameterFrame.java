@@ -73,6 +73,16 @@ public class ParameterFrame extends JInternalFrame {
         setVisible(true);
     }
 
+    /** Called after a successful desktop build. Restart creates a fresh frame. */
+    public void lockFixedParameters() {
+        for (Field field : ParameterInspector.extractModelParameters(target.getClass())) {
+            GUIparameter parameter = field.getAnnotation(GUIparameter.class);
+            if (parameter != null && !parameter.runtimeModifiable()) {
+                binder.lockParameter(metawidget, field.getName());
+            }
+        }
+    }
+
     public void save() {
         binder.save(metawidget);
     }
