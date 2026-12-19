@@ -257,6 +257,6 @@ public final class MemoryMonitor implements AutoCloseable {
     static String heapWarning(double pct, long usedMb, long maxMb) {
         return "WARNING: Java heap is " + String.format(Locale.ROOT, "%.1f", pct)
             + "% (" + usedMb + " / " + maxMb + " MiB). "
-            + "Heap exhaustion likely - consider reducing population size or batch size.";
+            + "If the heap is exhausted, consider reducing the population size.";
     }
 }

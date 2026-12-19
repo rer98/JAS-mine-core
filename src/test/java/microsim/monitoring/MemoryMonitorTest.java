@@ -135,7 +135,7 @@ public class MemoryMonitorTest {
             MemoryMonitor.containerWarning(90.5, 905, 1000, 990, OptionalLong.of(85))
         );
         assertEquals(
-            "WARNING: Java heap is 91.0% (91 / 100 MiB). Heap exhaustion likely - consider reducing population size or batch size.",
+            "WARNING: Java heap is 91.0% (91 / 100 MiB). If the heap is exhausted, consider reducing the population size.",
             MemoryMonitor.heapWarning(91.0, 91, 100)
         );
     }
