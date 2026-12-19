@@ -36,6 +36,19 @@ mvn javadoc:javadoc
 
 It is generated in `target/reports/apidocs`.
 
+## Web simulation completion
+
+`GET /simulation/status` includes a boolean `completed` for the current
+Build. It starts as `false`. When the engine emits `SystemEventType.End`,
+it becomes `true` and stays true until Reset. The existing `status` remains
+`paused` both after a manual pause and at the end of a run. A Step can also
+reach End. Before Build and after Reset, the server reports
+`{"status":"not_initialized","completed":false}`.
+
+The flag records the engine event only. Consumers that depend on exported
+files should also validate the outputs. Models that only pause or exhaust
+their event queue without emitting End will keep `completed` set to `false`.
+
 ## Shared memory monitoring
 
 `microsim.monitoring.MemoryMonitor` supplies the same memory monitoring to the

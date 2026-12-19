@@ -18,14 +18,19 @@ public final class SimulationLifecycleResponses {
     private SimulationLifecycleResponses() {}
 
     public static Map<String, Object> notInitializedStatus() {
-        return Map.of("status", "not_initialized");
+        return Map.of("status", "not_initialized", "completed", false);
     }
 
     public static Map<String, Object> currentStatus(boolean running, double time, boolean built) {
+        return currentStatus(running, time, built, false);
+    }
+
+    public static Map<String, Object> currentStatus(boolean running, double time, boolean built, boolean completed) {
         return Map.of(
             "status", running ? "running" : "paused",
             "time", time,
-            "built", built
+            "built", built,
+            "completed", completed
         );
     }
 

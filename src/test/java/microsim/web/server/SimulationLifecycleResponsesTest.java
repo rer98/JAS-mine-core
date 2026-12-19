@@ -20,18 +20,22 @@ import org.junit.jupiter.api.Test;
 public class SimulationLifecycleResponsesTest {
     @Test
     public void notInitializedStatusMatchesEndpointShape() {
-        assertEquals(Map.of("status", "not_initialized"), SimulationLifecycleResponses.notInitializedStatus());
+        assertEquals(Map.of("status", "not_initialized", "completed", false), SimulationLifecycleResponses.notInitializedStatus());
     }
 
     @Test
     public void currentStatusReportsRunningOrPausedWithTimeAndBuildFlag() {
         assertEquals(
-            Map.of("status", "running", "time", 12.5, "built", true),
+            Map.of("status", "running", "time", 12.5, "built", true, "completed", false),
             SimulationLifecycleResponses.currentStatus(true, 12.5, true)
         );
         assertEquals(
-            Map.of("status", "paused", "time", 0.0, "built", false),
+            Map.of("status", "paused", "time", 0.0, "built", false, "completed", false),
             SimulationLifecycleResponses.currentStatus(false, 0.0, false)
+        );
+        assertEquals(
+            Map.of("status", "paused", "time", 0.0, "built", true, "completed", true),
+            SimulationLifecycleResponses.currentStatus(false, 0.0, true, true)
         );
     }
 

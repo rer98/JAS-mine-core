@@ -7,9 +7,11 @@ import microsim.web.server.SessionStorage;
 import java.nio.file.Path;
 import microsim.data.GUIParameterHistory;
 import microsim.data.db.DatabaseUtils;
+import microsim.engine.EngineListener;
 import microsim.engine.ExperimentBuilder;
 import microsim.engine.SimulationEngine;
 import microsim.engine.SimulationManager;
+import microsim.event.SystemEventType;
 import microsim.gui.GuiUtils;
 import microsim.web.server.ApiErrors;
 import microsim.web.server.HardResetAuth;
@@ -102,6 +104,19 @@ public class SimulationServer {
 
     // Runtime state
     private static SimulationEngine engine;
+    private static RunCompletion completion;
+
+    // The engine can deliver End on its own thread or inside a web Step.
+    // Never take the server lock from the callback: Reset may be waiting for that step.
+    private static final class RunCompletion implements EngineListener {
+        private volatile boolean completed;
+
+        @Override
+        public void onEngineEvent(SystemEventType event) {
+            if (event == SystemEventType.End) completed = true;
+        }
+    }
+
     private static SimulationManager model;
     private static SimulationManager collector;
     // private static SimulationManager observer;
@@ -453,8 +468,7 @@ public class SimulationServer {
         var result = new java.util.LinkedHashMap<String,Object>(microsim.web.server.SafeDiagnostics.snapshot());
         if (!lock.readLock().tryLock()) result.put("state", Map.of("status", "busy"));
         else try {
-            result.put("state", engine == null ? SimulationLifecycleResponses.notInitializedStatus()
-                    : SimulationLifecycleResponses.currentStatus(engine.getRunningStatus(), engine.getTime(), engine.getModelBuildStatus()));
+            result.put("state", currentStatus());
         } finally { lock.readLock().unlock(); }
         ctx.json(result);
     }
@@ -510,18 +524,19 @@ public class SimulationServer {
         }
     }
 
+    // Called under the server read lock. Read completion first so that an observed
+    // End also publishes the engine's preceding pause and event queue clear.
+    private static Map<String, Object> currentStatus() {
+        if (engine == null) return SimulationLifecycleResponses.notInitializedStatus();
+        boolean completed = completion != null && completion.completed;
+        return SimulationLifecycleResponses.currentStatus(
+            engine.getRunningStatus(), engine.getTime(), engine.getModelBuildStatus(), completed);
+    }
+
     private static void handleStatus(Context ctx) {
         lock.readLock().lock();
         try {
-            if (engine == null) {
-                ctx.json(SimulationLifecycleResponses.notInitializedStatus());
-                return;
-            }
-            ctx.json(SimulationLifecycleResponses.currentStatus(
-                engine.getRunningStatus(),
-                engine.getTime(),
-                engine.getModelBuildStatus()
-            ));
+            ctx.json(currentStatus());
         } finally {
             lock.readLock().unlock();
         }
@@ -892,6 +907,8 @@ public class SimulationServer {
             addLogMessage("--- Building New Simulation ---");
             addLogMessage("-----------------------------");
             engine.buildModels();
+            completion = new RunCompletion();
+            engine.addEngineListener(completion);
             String outputRun = null;
             try {
                 File outputFolder = new File(engine.getCurrentExperiment().getOutputFolder());
@@ -1036,6 +1053,13 @@ public class SimulationServer {
         SimulationEngine activeEngine = engine;
         if (activeEngine != null) {
             if (activeEngine.getRunningStatus()) activeEngine.pause();
+            // step() holds the engine monitor while iterating over listeners.
+            synchronized (activeEngine) {
+                if (completion != null) {
+                    activeEngine.removeEngineListener(completion);
+                    completion = null;
+                }
+            }
             Path retiredRun = activeEngine.getCurrentExperiment() == null ? null
                 : Path.of(activeEngine.getCurrentExperiment().getOutputFolder());
             activeEngine.disposeModels();
