@@ -16,7 +16,25 @@ public final class StorageProtection {
     public record Claim(Path base, String reason) {}
     private static final Map<String, Claim> DATABASES = new HashMap<>();
     private static final Set<Path> DIRECTORIES = new HashSet<>();
+    private static final Map<FileClaim, Set<Path>> FILES = new HashMap<>();
     private StorageProtection() {}
+
+    /** Each reader owns its own temporary cleanup exclusion, even for the same files. */
+    public static final class FileClaim implements AutoCloseable {
+        private FileClaim() {}
+        @Override public void close() {
+            synchronized (StorageProtection.class) { FILES.remove(this); }
+        }
+    }
+
+    public static synchronized FileClaim protectFiles(Path... files) {
+        FileClaim claim = new FileClaim();
+        Set<Path> paths = new HashSet<>();
+        for (Path file : files) paths.add(file.toAbsolutePath().normalize());
+        FILES.put(claim, paths);
+        return claim;
+    }
+
     public static synchronized void protectDatabase(String owner, Path base, String reason) {
         DATABASES.put(Objects.requireNonNull(owner), new Claim(base.toAbsolutePath().normalize(), reason));
     }
@@ -28,6 +46,7 @@ public final class StorageProtection {
     public static synchronized List<String> reasons(Path path) {
         Path p = path.toAbsolutePath().normalize();
         List<String> reasons = new ArrayList<>();
+        if (FILES.values().stream().anyMatch(paths -> paths.contains(p))) reasons.add("Output in use");
         for (Path dir : DIRECTORIES) if (p.startsWith(dir)) reasons.add("Model-protected directory");
         for (Claim c : DATABASES.values()) {
             // H2 database base plus suffix covers main, lock, trace and temporary files.
@@ -43,6 +62,7 @@ public final class StorageProtection {
     public static synchronized boolean protectsAncestor(Path directory) {
         Path p = directory.toAbsolutePath().normalize();
         return DATABASES.values().stream().anyMatch(c -> c.base().startsWith(p))
+            || FILES.values().stream().anyMatch(paths -> paths.stream().anyMatch(file -> file.startsWith(p)))
             || DIRECTORIES.stream().anyMatch(d -> d.startsWith(p) || p.startsWith(d));
     }
 }

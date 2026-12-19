@@ -4,6 +4,10 @@ import io.javalin.Javalin;
 import io.javalin.http.Context;
 
 import microsim.web.server.SessionStorage;
+import microsim.web.server.CompletedRun;
+import java.time.Instant;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
 import java.nio.file.Path;
 import microsim.data.GUIParameterHistory;
 import microsim.data.db.DatabaseUtils;
@@ -37,6 +41,7 @@ import microsim.web.server.TabularDataUtils;
 import microsim.web.server.TabularExportUtils;
 import microsim.web.server.WebServerConfig;
 import microsim.web.server.WebBuildValidator;
+import microsim.web.server.WebBuildQueue;
 import microsim.web.server.SqlSafety;
 
 import java.io.PrintStream;
@@ -105,15 +110,112 @@ public class SimulationServer {
     // Runtime state
     private static SimulationEngine engine;
     private static RunCompletion completion;
+    private static final List<CompletedRun> completedRuns = new CopyOnWriteArrayList<>();
+
+    private static volatile Consumer<CompletedRun> completedRunHandler;
+    private static WebBuildQueue buildQueue;
+
+    /** Optional, read-only aggregate delivery. Never pass directories or engine objects to the client. */
+    public interface RunResults {
+        List<Map<String, Object>> runs(List<CompletedRun> completed);
+        byte[] read(UUID run, Map<String, String> selection) throws Exception;
+    }
+
+    private static RunResults runResults;
+
+    public static void setRunResults(RunResults results) {
+        runResults = results;
+    }
+
+    // Reads must work while a later Build owns the engine lock.
+    private static void handleRunResults(Context ctx) {
+        ctx.header("Cache-Control", "private, no-store");
+        if (runResults == null) { ApiErrors.jsonError(ctx, 404, "Results unavailable"); return; }
+        var query = ctx.queryParamMap();
+        if (query.isEmpty()) {
+            ctx.json(Map.of("runs", runResults.runs(completedRuns())));
+            return;
+        }
+        boolean catalogue = query.keySet().equals(Set.of("run"));
+        if ((!catalogue && !query.keySet().equals(Set.of("run", "variable", "stratifier", "kind")))
+                || query.values().stream().anyMatch(v -> v.size() != 1 || v.getFirst().isEmpty()
+                        || v.getFirst().length() > 160)) {
+            ApiErrors.jsonError(ctx, 400, "Invalid chart selection");
+            return;
+        }
+        try {
+            String id = ctx.queryParam("run");
+            UUID run = UUID.fromString(id);
+            if (!run.toString().equals(id)) throw new IllegalArgumentException();
+            var selection = catalogue ? Map.<String,String>of() : Map.of("variable", ctx.queryParam("variable"),
+                    "stratifier", ctx.queryParam("stratifier"), "kind", ctx.queryParam("kind"));
+            byte[] body = runResults.read(run, selection);
+            if (body == null) { ApiErrors.jsonError(ctx, 404, "Run is not ready"); return; }
+            ctx.contentType("application/json").result(body);
+        } catch (IllegalArgumentException invalid) {
+            ApiErrors.jsonError(ctx, 400, "Invalid chart selection");
+        } catch (Exception failure) {
+            if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+            ApiErrors.jsonError(ctx, 503, "Chart unavailable. Please retry.");
+        }
+    }
+
+    public static void setBuildQueue(WebBuildQueue queue) {
+        buildQueue = queue;
+    }
+
+    /**
+     * Register before starting the server. Called once per End while the engine
+     * still owns the run. Only reserve inputs and enqueue work here. Do not
+     * perform I/O, wait for consumers or call back into the server.
+     */
+    public static void setCompletedRunHandler(Consumer<CompletedRun> handler) {
+        completedRunHandler = handler;
+    }
+
+    /** This process serves one web session. Never serialise this private metadata to a browser. */
+    public static List<CompletedRun> completedRuns() {
+        return List.copyOf(completedRuns);
+    }
 
     // The engine can deliver End on its own thread or inside a web Step.
     // Never take the server lock from the callback: Reset may be waiting for that step.
     private static final class RunCompletion implements EngineListener {
+        private final UUID id = UUID.randomUUID();
+        private final int number = engine.getCurrentRunNumber();
+        private final long seed = engine.getRandomSeed();
+        private final Path directory;
+        private final List<GUIParameterHistory.ParameterValue> parameters;
         private volatile boolean completed;
 
+        RunCompletion(Path directory, ExperimentBuilder builder) {
+            this.directory = directory;
+            List<GUIParameterHistory.ParameterValue> snapshot;
+            try {
+                snapshot = GUIParameterHistory.capture(builder, model, collector);
+            } catch (IllegalAccessException | RuntimeException e) {
+                // Optional reporting must not turn a successful Build into a failure.
+                addLogMessage("Run parameter snapshot unavailable (" + e.getClass().getSimpleName() + ")");
+                snapshot = List.of();
+            }
+            parameters = snapshot;
+        }
+
         @Override
-        public void onEngineEvent(SystemEventType event) {
-            if (event == SystemEventType.End) completed = true;
+        public synchronized void onEngineEvent(SystemEventType event) {
+            if (event != SystemEventType.End || completed) return;
+            var run = new CompletedRun(id, number, seed, Instant.now(), directory, parameters);
+            var handler = completedRunHandler;
+            if (handler != null) {
+                try {
+                    handler.accept(run);
+                } catch (RuntimeException failure) {
+                    // A downstream failure cannot invalidate the completed simulation.
+                    DIAGNOSTIC_SINK.println("Completed run handoff failed (" + failure.getClass().getSimpleName() + ")");
+                }
+            }
+            completedRuns.add(run);
+            completed = true;
         }
     }
 
@@ -270,7 +372,12 @@ public class SimulationServer {
             config.routes.get("/simulation/storage", SimulationServer::handleStorage);
             config.routes.post("/simulation/storage/preview", ctx -> handleCleanup(ctx, false));
             config.routes.post("/simulation/storage/delete", ctx -> handleCleanup(ctx, true));
+            config.routes.get("/simulation/results", SimulationServer::handleRunResults);
             config.routes.post("/simulation/build", SimulationServer::handleBuild);
+            // Must remain accessible while Build owns the simulation write lock.
+            config.routes.get("/simulation/build-progress", ctx -> ctx.json(buildQueue == null
+                    ? Map.of("phase", "unsupported") : buildQueue.progress()));
+            config.routes.post("/simulation/build-decision", SimulationServer::handleBuildDecision);
             config.routes.get("/simulation/startup", ctx -> {
                 if (requireDataToken(ctx)) {
                     var status = startupSession == null ? Map.<String,Object>of("supported", false) : startupSession.status();
@@ -536,7 +643,9 @@ public class SimulationServer {
     private static void handleStatus(Context ctx) {
         lock.readLock().lock();
         try {
-            ctx.json(currentStatus());
+            var status = new LinkedHashMap<>(currentStatus());
+            if (buildQueue != null) status.put("buildScheduling", true);
+            ctx.json(status);
         } finally {
             lock.readLock().unlock();
         }
@@ -801,6 +910,10 @@ public class SimulationServer {
         if (startupSession == null) { ApiErrors.jsonError(ctx, 404, "No model startup choices"); return; }
         if (!lock.writeLock().tryLock()) { ApiErrors.jsonError(ctx, 409, "Model is busy"); return; }
         try {
+            if (buildQueue != null && buildQueue.reserved()) {
+                ApiErrors.jsonError(ctx, 409, "A Build is pending. Cancel it before changing the session.");
+                return;
+            }
             Map<?, ?> body = ctx.bodyAsClass(Map.class);
             if (confirm) {
                 if (!(body.get("token") instanceof String token)) throw new IllegalArgumentException("Missing review token");
@@ -822,7 +935,39 @@ public class SimulationServer {
         finally { lock.writeLock().unlock(); }
     }
 
+    private static void handleBuildDecision(Context ctx) {
+        if (buildQueue == null) { ApiErrors.jsonError(ctx, 404, "No Build queue"); return; }
+        Map<?, ?> body;
+        try { body = ctx.bodyAsClass(Map.class); }
+        catch (Exception invalid) { body = null; }
+        if (body == null || !(body.get("ticket") instanceof String ticket)
+                || !(body.get("action") instanceof String action) || !Set.of("now", "cancel").contains(action)) {
+            ApiErrors.jsonError(ctx, 400, "Expected a Build ticket and decision");
+            return;
+        }
+        ctx.json(buildQueue.decide(ticket, action));
+    }
+
     private static void handleBuild(Context ctx) {
+        var queue = buildQueue;
+        if (queue == null) { executeBuild(ctx, null); return; }
+        if (!queue.reserve()) { ApiErrors.jsonError(ctx, 409, "Build already requested"); return; }
+        try {
+            switch (queue.awaitPermission()) {
+                case CHECKING -> executeBuild(ctx, queue);
+                case CANCELLED -> ctx.status(409).json(Map.of("code", "build_cancelled", "error", "Build cancelled"));
+                default -> ctx.status(409).json(Map.of("code", "build_wait_expired",
+                        "error", "The wait for results expired. Please retry Build."));
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            ApiErrors.jsonError(ctx, 503, "Build interrupted before starting");
+        } finally {
+            queue.release();
+        }
+    }
+
+    private static void executeBuild(Context ctx, WebBuildQueue queue) {
         lock.writeLock().lock();
         try {
             if (engine != null && engine.getModelBuildStatus()) {
@@ -867,6 +1012,7 @@ public class SimulationServer {
                 }
             }
             if (startupSession != null) startupSession.buildStarting();
+            if (queue != null) queue.started();
             inputPolicyBuildStarted = true;
             engine = SimulationEngine.getInstance();
             engine.reset();
@@ -907,16 +1053,15 @@ public class SimulationServer {
             addLogMessage("--- Building New Simulation ---");
             addLogMessage("-----------------------------");
             engine.buildModels();
-            completion = new RunCompletion();
-            engine.addEngineListener(completion);
-            String outputRun = null;
+            Path outputFolder = null;
             try {
-                File outputFolder = new File(engine.getCurrentExperiment().getOutputFolder());
-                outputRun = outputFolder.getName();
-                addLogMessage("--- Output run: " + outputRun + " ---");
+                outputFolder = Path.of(engine.getCurrentExperiment().getOutputFolder()).toAbsolutePath().normalize();
+                addLogMessage("--- Output run: " + outputFolder.getFileName() + " ---");
             } catch (Exception e) {
                 addLogMessage("--- Output run: unavailable (" + e.getClass().getSimpleName() + ") ---");
             }
+            completion = new RunCompletion(outputFolder, experimentBuilder);
+            engine.addEngineListener(completion);
             ctx.json(SimulationLifecycleResponses.timedStatus("built", engine.getTime()));
         } catch (Exception e) {
             // Never leave stale model references available to Start after a
@@ -1078,6 +1223,10 @@ public class SimulationServer {
     private static void handleReset(Context ctx) {
         lock.writeLock().lock();
         try {
+            if (buildQueue != null && buildQueue.reserved()) {
+                ApiErrors.jsonError(ctx, 409, "A Build is pending. Cancel it before changing the session.");
+                return;
+            }
             disposeSimulationState(true);
 
             // Check if engine is in a bad state (thread terminated, likely from exception)
@@ -1415,6 +1564,10 @@ public class SimulationServer {
         if (!requireDataToken(ctx)) return;
         if (!lock.writeLock().tryLock()) { ApiErrors.jsonError(ctx, 409, "Model is busy; retry upload later"); return; }
         try {
+            if (buildQueue != null && buildQueue.reserved()) {
+                ApiErrors.jsonError(ctx, 409, "A Build is pending. Cancel it before changing the session.");
+                return;
+            }
             if (engine != null && engine.getModelBuildStatus()) {
                 ctx.status(409).json(Map.of("error", "Input files can only be changed before Build. Reset before changing input files."));
                 return;

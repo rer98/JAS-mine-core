@@ -49,6 +49,55 @@ The flag records the engine event only. Consumers that depend on exported
 files should also validate the outputs. Models that only pause or exhaust
 their event queue without emitting End will keep `completed` set to `false`.
 
+Server-side consumers can call `SimulationServer.completedRuns()` to obtain
+an immutable session snapshot in completion order. The server records each
+Build once at End, even if Reset precedes the next status request. Each record
+holds a unique ID, run number, completion time, engine seed, output directory
+and the effective annotated Build settings. For runtime edits consult
+`GUIparameters.csv`. Models that seed the generator directly may use a
+different seed from the engine setting.
+
+This history lives in the web process and ends with the session. Keep it
+private, since paths and settings may contain sensitive information. Files
+can be cleaned up independently. Before checking or reading a run's files,
+use `StorageProtection.protectFiles(...)` in try-with-resources to exclude
+those paths from session cleanup until the reader finishes. Validate that
+the files are still present after taking the claim. Perform file processing
+outside the engine callback.
+
+An optional `SimulationServer.setCompletedRunHandler(...)` consumer can
+reserve files and enqueue work at End, before Reset can retire the run.
+Register it before starting the web server. The consumer runs on the
+engine thread or on the caller of Step. It must return immediately.
+A consumer exception leaves the completion record and flag intact.
+
+### Serving completed results
+
+Launchers can register a `SimulationServer.RunResults` provider before
+startup. The authenticated `GET /simulation/results` endpoint returns
+a summary of completed runs, a catalogue for a single `run` UUID, or
+a section when `variable`, `stratifier` and `kind` are also supplied.
+The provider must supply only approved aggregate content and use
+session-local immutable publications. The endpoint takes no engine lock.
+Without a provider it returns HTTP 404.
+
+### Waiting for session results before Build
+
+A web launcher can register a `WebBuildQueue` with
+`SimulationServer.setBuildQueue(...)` before starting the server. The supplier
+must return an in-memory preparation snapshot without taking the engine lock.
+Only these sessions advertise `buildScheduling` in `/simulation/status`.
+The original Build request waits for up to 12 minutes outside the engine
+lock. Clients must allow this time in addition to their usual Build timeout.
+
+Poll `GET /simulation/build-progress` during a scheduled Build. A queued
+request can be withdrawn or released early by posting its `ticket` and
+an `action` of `cancel` or `now` to `/simulation/build-decision`.
+The response gives the current snapshot. Only the original Build request
+can start the model. Decisions for old tickets have no effect. The
+`checking` phase includes validation and storage checks. The `building`
+phase starts when the server commits to running the Build.
+
 ## Shared memory monitoring
 
 `microsim.monitoring.MemoryMonitor` supplies the same memory monitoring to the

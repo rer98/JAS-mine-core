@@ -80,6 +80,30 @@ class SessionStorageTest {
             assertThrows(IllegalArgumentException.class,()->s.delete((String)preview.get("token"),List.of("output/first")));
         } finally {StorageProtection.release(out);StorageProtection.release(pop);}
     }
+    @Test void outputReadersProtectOnlyTheFilesTheyUseUntilBothClose() throws Exception {
+        Path person = file("output/old/csv/Person.csv");
+        Path unit = file("output/old/csv/BenefitUnit.csv");
+        Path other = file("output/old/csv/Household.csv");
+        var session = storage();
+        session.retire(root.resolve("output/old"));
+        var selected = List.of("output/old");
+        var stale = session.preview();
+        try (var first = StorageProtection.protectFiles(person, unit);
+             var second = StorageProtection.protectFiles(person)) {
+            assertThrows(IllegalArgumentException.class, () -> session.delete((String) stale.get("token"), selected));
+            session.delete((String) session.preview().get("token"), selected);
+            assertTrue(Files.exists(person));
+            assertTrue(Files.exists(unit));
+            assertFalse(Files.exists(other));
+            first.close();
+            session.delete((String) session.preview().get("token"), selected);
+            assertTrue(Files.exists(person));
+            assertFalse(Files.exists(unit));
+        }
+        session.delete((String) session.preview().get("token"), selected);
+        assertFalse(Files.exists(root.resolve("output/old")));
+    }
+
     @Test void independentOwnersMustBothReleaseBeforeDatabaseBecomesEligible() throws Exception {
         Path db=file("output/old/input/input.mv.db");String one=owner(),two=owner();
         try {
