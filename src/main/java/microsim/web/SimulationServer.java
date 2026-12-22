@@ -422,7 +422,8 @@ public class SimulationServer {
             // To access input directory
             config.routes.get("/simulation/input/list", SimulationServer::handleInputList);
             config.routes.get("/simulation/input/download", SimulationServer::handleInputDownload);
-            config.routes.post("/simulation/input/upload", SimulationServer::handleInputUpload);
+            config.routes.post("/simulation/input/upload", ctx -> handleInputReplacement(ctx, false));
+            config.routes.post("/simulation/input/restore", ctx -> handleInputReplacement(ctx, true));
 
             // For database querying via JAS-mine Web
             config.routes.post("/simulation/db/query", SimulationServer::handleDbQuery);
@@ -1503,6 +1504,13 @@ public class SimulationServer {
                     String reason = inputReadOnlyReason(new File("input", (String) entry.get("path")));
                     item.put("editable", reason == null);
                     if (reason != null) item.put("readOnlyReason", reason);
+                    else if (!recursive && startupSession != null) {
+                        String relative = (String) entry.get("path");
+                        Path original = startupSession.originalWorkbook(relative);
+                        if (original != null) {
+                            item.put("modified", Files.mismatch(original, Path.of("input", relative)) != -1);
+                        }
+                    }
                 }
                 described.add(item);
             }
@@ -1560,7 +1568,7 @@ public class SimulationServer {
     }
 
 
-    private static void handleInputUpload(Context ctx) {
+    private static void handleInputReplacement(Context ctx, boolean restore) {
         if (!requireDataToken(ctx)) return;
         if (!lock.writeLock().tryLock()) { ApiErrors.jsonError(ctx, 409, "Model is busy; retry upload later"); return; }
         try {
@@ -1597,12 +1605,19 @@ public class SimulationServer {
                 ctx.status(403).json(Map.of("code", "input_read_only", "error", readOnlyReason));
                 return;
             }
-            try (java.io.InputStream in = ctx.bodyInputStream()) {
+            // The client selects only the target. The provider owns the original,
+            // and both operations use the same permission and validation checks.
+            Path original = restore && startupSession != null ? startupSession.originalWorkbook(path) : null;
+            if (restore && original == null) {
+                ApiErrors.jsonError(ctx, 409, "No original workbook is available for this file.");
+                return;
+            }
+            try (java.io.InputStream in = restore ? Files.newInputStream(original, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                                                   : ctx.bodyInputStream()) {
                 InputFileUtils.replaceInputFile(file, in);
             }
-            // An uploaded input file may change @GUIparameter defaults.
             cachedParameters = null;
-            ctx.json(Map.of("status", "uploaded", "path", path));
+            ctx.json(Map.of("status", restore ? "restored" : "uploaded", "path", path));
         } catch (microsim.web.server.UploadLimits.LimitException e) {
             ApiErrors.jsonError(ctx, e.status, e.getMessage());
         } catch (IllegalArgumentException e) {

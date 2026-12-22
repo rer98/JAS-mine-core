@@ -96,5 +96,13 @@ public final class WebStartupSession {
         provider.validateBuild();
     }
 
+    /** The caller holds the server lifecycle lock and checks file access separately. */
+    public synchronized java.nio.file.Path originalWorkbook(String path) {
+        if (state.equals("preparing") || !InputFileUtils.isExcelFile(path)) return null;
+        var original = provider.originalWorkbook(path);
+        return original != null && java.nio.file.Files.isRegularFile(original, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                ? original : null;
+    }
+
     public synchronized void buildStarting() { buildStarted = true; }
 }

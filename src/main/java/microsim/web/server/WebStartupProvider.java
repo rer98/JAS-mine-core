@@ -36,6 +36,10 @@ public interface WebStartupProvider {
     default void discardUploads() throws Exception {
         throw new IllegalArgumentException("Startup uploads are not supported by this model");
     }
+    /** Trusted session copy for an optional, individually restorable model workbook.
+     * The path is relative to input/. Never return an active file or a candidate upload. */
+    default java.nio.file.Path originalWorkbook(String path) { return null; }
+
     /** Read-only check of readiness and the inputs covered by confirmation. */
     void validateBuild() throws Exception;
 }
