@@ -11,6 +11,12 @@ public final class StartupUploads {
     private StartupUploads() {}
     public static void store(Path root, String relative, InputStream body, long fileLimit,
             long totalLimit, long freeReserve) throws IOException {
+        store(root, relative, body, fileLimit, totalLimit, freeReserve, file -> {});
+    }
+
+    /** Check the complete, bounded file before replacing any previously accepted candidate. */
+    public static void store(Path root, String relative, InputStream body, long fileLimit,
+            long totalLimit, long freeReserve, java.util.function.Consumer<Path> validate) throws IOException {
         Files.createDirectories(root);
         if (relative == null || relative.isBlank()) throw new IllegalArgumentException("Missing candidate file path");
         var resolved = InputFileUtils.resolveInputPath(root.toFile(), relative);
@@ -47,6 +53,7 @@ public final class StartupUploads {
                 if (count == 0) throw new IOException("Empty uploads are not accepted");
             }
             WorkbookBudget.validate(temp, target.getFileName().toString());
+            validate.accept(temp);
             Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         } finally { Files.deleteIfExists(temp); }
     }
