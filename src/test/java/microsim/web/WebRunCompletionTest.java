@@ -157,6 +157,69 @@ class WebRunCompletionTest {
     }
 
     @Test
+    void startAndStatusReturnWhileTheFirstEventIsStillRunning() throws Exception {
+        var entered = new CountDownLatch(1);
+        var finish = new CountDownLatch(1);
+        var failed = new AtomicReference<Throwable>();
+        // Use the real synchronized step and Start notification. Run just one
+        // event so no engine thread or simulation data survives the test.
+        class OneStepEngine extends SimulationEngine {
+            @Override public void run() {
+                try {
+                    synchronized (this) {
+                        while (!getRunningStatus()) wait();
+                    }
+                    step();
+                } catch (Throwable t) { failed.set(t); }
+            }
+            @Override public void setRunningStatus(boolean running) {
+                super.setRunningStatus(running);
+                // Exercise the previously possible interleaving deterministically.
+                if (running && !Thread.holdsLock(this)) {
+                    try { assertTrue(entered.await(3, TimeUnit.SECONDS)); }
+                    catch (InterruptedException e) { throw new AssertionError(e); }
+                }
+            }
+        }
+        replace(SimulationEngine.class, "instance", null);
+        replace(SimulationEngine.class, "rnd", null);
+        var engine = new OneStepEngine();
+        engine.setDaemon(true);
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            replace(SimulationServer.class, "engine", engine);
+            replace(SimulationServer.class, "model", new Model());
+            replace(SimulationServer.class, "completion", null);
+            var built = SimulationEngine.class.getDeclaredField("modelBuild");
+            built.setAccessible(true);
+            built.setBoolean(engine, true);
+            engine.getEventQueue().scheduleOnce(new Event() {
+                @Override public void fireEvent() {
+                    entered.countDown();
+                    try { assertTrue(finish.await(10, TimeUnit.SECONDS)); }
+                    catch (InterruptedException e) { throw new AssertionError(e); }
+                }
+            }, 2021, 0);
+            try {
+                var start = executor.submit(() -> request("handleStart"));
+                assertTrue(entered.await(3, TimeUnit.SECONDS));
+                assertEquals(Map.of("status", "started", "time", 0.0), start.get(2, TimeUnit.SECONDS));
+                var status = executor.submit(() -> request("handleStatus")).get(2, TimeUnit.SECONDS);
+                assertEquals("running", status.get("status"));
+                assertEquals(2021.0, status.get("time"));
+                assertFalse((Boolean) status.get("completed"));
+                assertTrue(engine.isAlive());
+            } finally {
+                finish.countDown();
+                engine.join(3000);
+            }
+            assertFalse(engine.isAlive());
+            assertNull(failed.get());
+        } finally {
+            for (var entry : saved.entrySet()) entry.getKey().set(null, entry.getValue());
+        }
+    }
+
+    @Test
     void completionBelongsOnlyToTheCurrentBuild(@TempDir Path temp) throws Exception {
         Field historyField = SimulationServer.class.getDeclaredField("completedRuns");
         historyField.setAccessible(true);

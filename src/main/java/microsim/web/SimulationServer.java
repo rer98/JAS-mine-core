@@ -1093,12 +1093,20 @@ public class SimulationServer {
                 ApiErrors.jsonError(ctx, 409, "Simulation already running");
                 return;
             }
-            if (!engine.isAlive()) {
-                engine.startSimulation();
-            } else {
-                engine.setRunningStatus(true);
+            // startSimulation wakes the engine before notifying Start listeners.
+            // Keep that notification and the timestamp together: otherwise the
+            // first synchronized step can win the monitor and block this response
+            // (and all status reads) for the duration of a simulation event.
+            double startedAt;
+            synchronized (engine) {
+                if (!engine.isAlive()) {
+                    engine.startSimulation();
+                } else {
+                    engine.setRunningStatus(true);
+                }
+                startedAt = engine.getTime();
             }
-            ctx.json(SimulationLifecycleResponses.timedStatus("started", engine.getTime()));
+            ctx.json(SimulationLifecycleResponses.timedStatus("started", startedAt));
         } catch (IllegalThreadStateException e) {
             ctx.status(409).json(SimulationLifecycleResponses.restartableEngineStateError());
         } catch (Exception e) {
