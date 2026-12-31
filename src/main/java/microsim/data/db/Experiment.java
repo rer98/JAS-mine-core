@@ -1,10 +1,14 @@
 package microsim.data.db;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.List;
-import java.util.UUID;
+import java.util.Locale;
 
 import jakarta.persistence.CascadeType;
 import jakarta.persistence.Column;
@@ -35,6 +39,7 @@ public class Experiment {
     @Temporal(value = TemporalType.TIMESTAMP)
     public Date timestamp;
 
+    /** Timestamp and optional collision suffix. The MultiRun label is stored separately. */
     @Column(name = "run_id")
     public String runId;
 
@@ -60,6 +65,9 @@ public class Experiment {
     @Transient
     private boolean generatedOutputFolder;
 
+    @Transient
+    private boolean outputClaimed;
+
     public Experiment() {
         initialiseOutputFolder();
     }
@@ -80,27 +88,51 @@ public class Experiment {
     public boolean isGeneratedOutputFolder() { return generatedOutputFolder; }
 
     public void initialiseOutputFolder() {
-
+        outputClaimed = false;
         if (null != Experiment.testOutputFolder) {
             outputFolder = Experiment.testOutputFolder;
             generatedOutputFolder = false;
             return;
         }
 
-        if (runId == null) {
-            SimpleDateFormat sdf = new SimpleDateFormat("yyyyMMddHHmmss");
-            // Keep the date prefix and numeric run-name alphabet used by the
-            // web exporters. UUID randomness is independent of the model RNG.
-            runId = sdf.format(new Date()) + "-" + Long.toUnsignedString(UUID.randomUUID().getMostSignificantBits());
-        }
-        // multiRunId represents the seed of this run
-        if (this.multiRunId == null) {
-            outputFolder = outputRootFolder + File.separatorChar + runId;
-        } else {
-            outputFolder = outputRootFolder + File.separatorChar + runId + "_" + multiRunId;
-        }
+        // Hibernate constructs Experiment instances too. Propose a name here,
+        // but only create a directory when an experiment is actually set up.
+        if (runId == null)
+            runId = new SimpleDateFormat("yyyyMMddHHmmss", Locale.ROOT).format(new Date());
+        outputFolder = outputRootFolder + File.separatorChar + runId + runLabel();
         generatedOutputFolder = true;
+    }
 
+    private String runLabel() {
+        return multiRunId == null ? "" : "_" + multiRunId;
+    }
+
+    /**
+     * Reserve a generated directory once per experiment. The engine calls this
+     * before notifying Build listeners. Direct setup callers need the same guarantee.
+     */
+    public synchronized void claimOutputFolder() throws IOException {
+        if (!generatedOutputFolder || outputClaimed) return;
+        Path proposed = Path.of(outputFolder);
+        String label = runLabel();
+        String base = runId;
+        if (!proposed.getFileName().toString().equals(base + label))
+            throw new IOException("Expected one output directory name with the current run label");
+        Path parent = proposed.getParent();
+        Files.createDirectories(parent);
+        for (long attempt = 1; ; attempt++) {
+            String candidate = attempt == 1 ? base : base + "-" + attempt;
+            Path directory = parent.resolve(candidate + label);
+            try {
+                Files.createDirectory(directory);
+                runId = candidate;
+                outputFolder = directory.toString();
+                outputClaimed = true;
+                return;
+            } catch (FileAlreadyExistsException occupied) {
+                // Leave the existing entry alone. All other I/O errors propagate.
+            }
+        }
     }
 
     public String getOutputFolder() {

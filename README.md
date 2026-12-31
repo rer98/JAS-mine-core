@@ -24,6 +24,28 @@ License: European Union Public Licence (EUPL)
 
 Features: Artificial Intelligence Simulation Social sciences
 
+## Generated run directories
+
+An ordinary run uses a local timestamp such as `20261231000346`. When the
+complete name is occupied, the next run tries `20261231000346-2`, then
+`20261231000346-3`, and so on. Each attempt creates the directory exclusively.
+Existing entries are left alone. Other filesystem errors stop setup.
+
+MultiRun adds the label supplied by `setupRunLabel()`. For example,
+`20261231000346_606_0` and `20261231000346_607_1` can coexist. A second
+claim for the first name would use `20261231000346-2_606_0`.
+
+The constructor proposes a name without touching the filesystem. The engine
+reserves it before Build listeners run. Direct users of `ExperimentManager`
+should read the final path after `setupExperiment`. Always use
+`getOutputFolder()` for file access. Explicit output paths are unchanged.
+
+The database keeps the two fields separate. For `20261231000346-2_606_0`,
+`RUN_ID` is `20261231000346-2` and `MULTI_RUN_ID` is `606_0`. As in the
+original timestamp format, two different labels can share a `RUN_ID`.
+Use the numeric experiment ID for joins within a database. Existing folders
+and database rows are unchanged.
+
 ## Documentation
 
 For web DB Explorer query restrictions, account setup and result limits, see

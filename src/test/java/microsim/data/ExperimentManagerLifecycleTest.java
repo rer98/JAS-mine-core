@@ -16,9 +16,16 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -29,6 +36,8 @@ import jakarta.persistence.EntityManager;
 import microsim.annotation.GUIparameter;
 import microsim.data.db.DatabaseUtils;
 import microsim.data.db.Experiment;
+import microsim.engine.SimulationEngine;
+import microsim.event.SystemEventType;
 
 class ExperimentManagerLifecycleTest {
 
@@ -87,29 +96,144 @@ class ExperimentManagerLifecycleTest {
         ExportCSV.directory = null;
     }
 
+    private static final String SECOND = "20261231000346";
+
+    private Experiment atSameSecond(String label) {
+        Experiment experiment = manager.createExperiment(label);
+        experiment.runId = SECOND;
+        experiment.initialiseOutputFolder();
+        return experiment;
+    }
+
     @Test
-    void generatedRunNamesRemainCompatibleAndNeverReuseAnExistingDirectory() throws Exception {
+    void buildListenerAndModelSeeTheSameReservedDirectory() {
+        manager.copyInputFolderStructure = false;
+        manager.saveExperimentOnDatabase = false;
+        var engine = new SimulationEngine() {};
+        engine.setMultiRunId("606_0");
+        List<String> observed = new ArrayList<>();
+        engine.addEngineListener(event -> {
+            if (event == SystemEventType.Build) {
+                Experiment run = engine.getCurrentExperiment();
+                assertTrue(Files.isDirectory(Path.of(run.getOutputFolder())));
+                observed.add(run.getOutputFolder());
+            }
+        });
+        try {
+            engine.buildModels();
+            assertEquals(List.of(engine.getCurrentExperiment().getOutputFolder()), observed);
+            assertEquals(Path.of(observed.getFirst(), "csv"), Path.of(ExportCSV.directory));
+        } finally {
+            engine.disposeModels();
+        }
+    }
+
+    @Test
+    void failedReservationDoesNotExposeAnExistingFileAsTheCurrentRun() throws Exception {
+        Path existing = Files.writeString(temporaryDirectory.resolve("blocked"), "keep");
+        Experiment.outputRootFolder = existing.toString();
+        var engine = new SimulationEngine() {};
+        engine.addEngineListener(event -> {
+            if (event == SystemEventType.Build) throw new AssertionError("Unreserved run");
+        });
+        var failure = assertThrows(microsim.exception.ExperimentSetupException.class, engine::buildModels);
+        assertTrue(failure.getCause() instanceof IOException);
+        assertNull(engine.getCurrentExperiment());
+        assertEquals("keep", Files.readString(existing));
+    }
+
+    @Test
+    void onlyCollisionsAreNumberedAndExistingOutputsAreUntouched() throws Exception {
         manager.saveExperimentOnDatabase = false;
         manager.copyInputFolderStructure = false;
-        var names = new java.util.HashSet<String>();
-        for (int i = 0; i < 1000; i++) {
-            Experiment experiment = manager.createExperiment("606_0");
-            assertTrue(names.add(experiment.getOutputFolder()));
-            assertTrue(experiment.runId.matches("[0-9]{14}-[0-9]+"));
-            assertTrue(experiment.getOutputFolder().endsWith("_606_0"));
-            assertTrue(microsim.web.server.PathSafety.isSafeTimestamp(Path.of(experiment.getOutputFolder()).getFileName().toString()));
+        assertTrue(manager.createExperiment(null).runId.matches("[0-9]{14}"));
+        assertTrue(manager.createExperiment("606_0").runId.matches("[0-9]{14}"));
+        Path root = Path.of(Experiment.outputRootFolder);
+        assertFalse(Files.exists(root));
+        for (int n = 1; n <= 12; n++) {
+            Experiment run = manager.setupExperiment(atSameSecond(null), new ModelFixture(n));
+            String name = SECOND + (n == 1 ? "" : "-" + n);
+            assertEquals(name, run.runId);
+            assertEquals(root.resolve(name), Path.of(run.getOutputFolder()));
+            assertEquals(root.resolve(name).resolve("csv"), Path.of(ExportCSV.directory));
+            assertTrue(microsim.web.server.PathSafety.isSafeTimestamp(name));
+            assertTrue(Files.exists(root.resolve(name).resolve("GUIparameters.csv")));
+            if (n == 1)
+                Files.writeString(root.resolve(name).resolve("GUIparameters.csv"), "earlier run must survive");
         }
-        Experiment collision = manager.createExperiment(null);
-        Path folder = Path.of(collision.getOutputFolder());
-        Files.createDirectories(folder);
-        Path sentinel = folder.resolve("GUIparameters.csv");
-        Files.writeString(sentinel, "earlier run must survive");
-        assertThrows(java.nio.file.FileAlreadyExistsException.class,
-                () -> manager.setupExperiment(collision, new ModelFixture(8)));
-        assertEquals("earlier run must survive", Files.readString(sentinel));
-        Experiment next = manager.createExperiment(null);
-        manager.setupExperiment(next, new ModelFixture(9));
-        assertTrue(Files.exists(Path.of(next.getOutputFolder(), "GUIparameters.csv")));
+        assertEquals("earlier run must survive", Files.readString(root.resolve(SECOND).resolve("GUIparameters.csv")));
+    }
+
+    @Test
+    void onlyIdenticalFullNamesCollideAndDatabaseKeepsLabelsSeparate() throws Exception {
+        String[] labels = {null, "606_0", "607_0", "606_1", "606_0", null};
+        List<String> expectedIds = List.of(SECOND, SECOND, SECOND, SECOND, SECOND + "-2", SECOND + "-2");
+        Path root = Path.of(Experiment.outputRootFolder);
+        for (int i = 0; i < labels.length; i++) {
+            Experiment run = manager.setupExperiment(atSameSecond(labels[i]), new ModelFixture(8));
+            assertEquals(labels[i], run.multiRunId);
+            assertEquals(expectedIds.get(i), run.runId);
+            String name = run.runId + (labels[i] == null ? "" : "_" + labels[i]);
+            assertEquals(root.resolve(name), Path.of(run.getOutputFolder()));
+            assertTrue(Files.isDirectory(root.resolve(name)));
+        }
+        EntityManager em = DatabaseUtils.getOutEntityManger();
+        try {
+            List<Experiment> rows = em.createQuery("from Experiment order by id", Experiment.class).getResultList();
+            assertEquals(expectedIds, rows.stream().map(row -> row.runId).toList());
+            assertEquals(java.util.Arrays.asList(labels), rows.stream().map(row -> row.multiRunId).toList());
+            assertEquals(labels.length, rows.stream().map(row -> row.id).distinct().count());
+        } finally {
+            em.close();
+        }
+    }
+
+    @Test
+    void concurrentClaimsAllocateEachNameOnce() throws Exception {
+        // Exercise just the allocation. Simultaneous model builds would also share engine globals.
+        int count = 16;
+        var start = new CountDownLatch(1);
+        var results = new ArrayList<Future<String>>();
+        try (var pool = Executors.newFixedThreadPool(count)) {
+            for (int i = 0; i < count; i++) {
+                Experiment run = atSameSecond("606_0");
+                results.add(pool.submit(() -> {
+                    start.await();
+                    run.claimOutputFolder();
+                    return Path.of(run.getOutputFolder()).getFileName().toString();
+                }));
+            }
+            start.countDown();
+            var names = new HashSet<String>();
+            for (var result : results)
+                assertTrue(names.add(result.get(10, TimeUnit.SECONDS)));
+            for (int i = 1; i <= count; i++) {
+                String name = SECOND + (i == 1 ? "" : "-" + i) + "_606_0";
+                assertTrue(names.contains(name));
+                assertTrue(Files.isDirectory(Path.of(Experiment.outputRootFolder, name)));
+            }
+        }
+    }
+
+    @Test
+    void occupiedFilesAreSkippedAndOtherIoFailuresPropagate() throws Exception {
+        Path root = Files.createDirectory(Path.of(Experiment.outputRootFolder));
+        Path existing = Files.writeString(root.resolve(SECOND), "keep");
+        Experiment run = atSameSecond(null);
+        run.claimOutputFolder();
+        assertEquals(SECOND + "-2", run.runId);
+        Experiment.outputRootFolder = existing.toString();
+        assertThrows(IOException.class, () -> atSameSecond(null).claimOutputFolder());
+        assertEquals("keep", Files.readString(existing));
+    }
+
+    @Test
+    void explicitTestFolderKeepsItsName() throws Exception {
+        Experiment.testOutputFolder = temporaryDirectory.toString();
+        Experiment run = manager.createExperiment("606_0");
+        run.claimOutputFolder();
+        assertEquals(Experiment.testOutputFolder, run.getOutputFolder());
+        assertFalse(run.isGeneratedOutputFolder());
     }
 
     @Test

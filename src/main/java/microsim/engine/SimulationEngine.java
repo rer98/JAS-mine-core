@@ -431,8 +431,15 @@ public class SimulationEngine extends Thread {
     /** Call the buildModel() method of each active SimModel. */
     public void buildModels() {
         executionTimer.reset();
-        currentExperiment = ExperimentManager.getInstance().createExperiment(multiRunId);
-
+        // A Build listener may read the run ID or write into the output folder.
+        // Never publish a proposed path that could belong to an earlier run.
+        Experiment next = ExperimentManager.getInstance().createExperiment(multiRunId);
+        try {
+            next.claimOutputFolder();
+        } catch (Exception e) {
+            throw setupFailure(e);
+        }
+        currentExperiment = next;
         turnOffDatabaseConnectionAvailable = (!turnOffDatabaseConnection);
 
         notifySimulationListeners(SystemEventType.Build);
@@ -441,21 +448,7 @@ public class SimulationEngine extends Thread {
             currentExperiment = ExperimentManager.getInstance().setupExperiment(currentExperiment,
                     models.toArray());
         } catch (Exception e) {
-            var failure = new microsim.exception.ExperimentSetupException(e);
-            // Failed input copies or database setup cannot produce a usable run.
-            // Attempt every cleanup, preserving the original cause if disposal fails.
-            modelBuild = false;
-            runningStatus = false;
-            eventQueue.clear();
-            for (SimulationManager manager : models) {
-                try { manager.dispose(); }
-                catch (RuntimeException cleanup) { failure.addSuppressed(cleanup); }
-            }
-            models.clear();
-            modelMap.clear();
-            try { microsim.data.db.DatabaseUtils.closeEntityManagerFactories(); }
-            catch (RuntimeException cleanup) { failure.addSuppressed(cleanup); }
-            throw failure;
+            throw setupFailure(e);
         }
 
         if (modelBuild)
@@ -469,6 +462,24 @@ public class SimulationEngine extends Thread {
         }
 
         modelBuild = true;
+    }
+
+    private microsim.exception.ExperimentSetupException setupFailure(Exception e) {
+        var failure = new microsim.exception.ExperimentSetupException(e);
+        // Failed input copies or database setup cannot produce a usable run.
+        // Attempt every cleanup, preserving the original cause if disposal fails.
+        modelBuild = false;
+        runningStatus = false;
+        eventQueue.clear();
+        for (SimulationManager manager : models) {
+            try { manager.dispose(); }
+            catch (RuntimeException cleanup) { failure.addSuppressed(cleanup); }
+        }
+        models.clear();
+        modelMap.clear();
+        try { microsim.data.db.DatabaseUtils.closeEntityManagerFactories(); }
+        catch (RuntimeException cleanup) { failure.addSuppressed(cleanup); }
+        return failure;
     }
 
     /**
