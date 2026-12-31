@@ -21,6 +21,8 @@ import javax.swing.SwingUtilities;
 import javax.swing.UIManager;
 import javax.swing.filechooser.FileSystemView;
 
+import org.apache.logging.log4j.LogManager;
+
 import com.formdev.flatlaf.FlatLightLaf;
 
 import microsim.data.GUIParameterHistory;
@@ -447,6 +449,32 @@ public class MicrosimShell extends JFrame {
         }
     }
 
+    /**
+     * Keep the model alongside the window. Applications may supply a custom
+     * ParameterFrame with only the original constructor and save() method.
+     */
+    record ParameterEditor(Object target, ParameterFrame frame) {
+        List<GUIParameterHistory.ParameterValue> apply() {
+            var before = snapshot();
+            frame.save();
+            if (before == null) return List.of();
+
+            var after = snapshot();
+            return after == null ? List.of() : GUIParameterHistory.changedValues(before, after);
+        }
+
+        private List<GUIParameterHistory.ParameterValue> snapshot() {
+            try {
+                return GUIParameterHistory.capture(target);
+            } catch (IllegalAccessException | RuntimeException e) {
+                // Optional history must not prevent edits to this or later frames.
+                LogManager.getLogger(MicrosimShell.class).warn(
+                        "Could not record parameter history for " + target.getClass().getName(), e);
+                return null;
+            }
+        }
+    }
+
     public class SimulationController implements EngineListener {
 
         private SimulationEngine callerEngine;
@@ -459,7 +487,7 @@ public class MicrosimShell extends JFrame {
 
         private MicrosimShell jasWindow;
 
-        private List<ParameterFrame> parameterFrames = new ArrayList<ParameterFrame>();
+        private final List<ParameterEditor> parameterEditors = new ArrayList<>();
 
         public SimulationController(MicrosimShell owner) {
             jasWindow = owner;
@@ -537,12 +565,8 @@ public class MicrosimShell extends JFrame {
 
         public void updateModelParams() {
             List<GUIParameterHistory.ParameterValue> changes = new ArrayList<>();
-            for (ParameterFrame parameterFrame : parameterFrames) {
-                try {
-                    changes.addAll(parameterFrame.saveAndGetChanges());
-                } catch (IllegalAccessException e) {
-                    throw new RuntimeException("Could not read updated GUI parameters", e);
-                }
+            for (ParameterEditor editor : parameterEditors) {
+                changes.addAll(editor.apply());
             }
 
             if (changes.isEmpty() || callerEngine.getCurrentExperiment() == null) return;
@@ -793,7 +817,7 @@ public class MicrosimShell extends JFrame {
             if (event.equals(SystemEventType.Step))
                 getJLabelTime().setText("" + callerEngine.getEventQueue().getTime());
             else if (event.equals(SystemEventType.Setup)) {
-                parameterFrames.clear();
+                parameterEditors.clear();
                 for (SimulationManager model : controller.callerEngine.getModelArray()) {
                     List<Field> fields = ParameterInspector.extractModelParameters(model.getClass());
 
@@ -895,12 +919,12 @@ public class MicrosimShell extends JFrame {
                         parameterFrame.setResizable(false); // Now in scrollpane, cannot resize anyway, so set to false.
                         GuiUtils.addWindow(parameterFrame);
                         // GuiUtils.addWindow(parameterFrame);
-                        parameterFrames.add(parameterFrame);
+                        parameterEditors.add(new ParameterEditor(model, parameterFrame));
                     }
                 }
             } else if (event.equals(SystemEventType.Build)) {
-                for (ParameterFrame parameterFrame : parameterFrames) {
-                    parameterFrame.save();
+                for (ParameterEditor editor : parameterEditors) {
+                    editor.frame().save();
                 }
             }
         }
