@@ -40,10 +40,10 @@ public class ParameterIntrospectionTest {
         @GUIparameter(description = "string parameter")
         public String stringValue = "initial";
 
-        @GUIparameter(description = "mode parameter")
+        @GUIparameter(name = " Selection ", section = " Choices ", description = "mode parameter")
         public Mode mode = Mode.LOW;
 
-        @GUIparameter(description = "fixed parameter", runtimeModifiable = false)
+        @GUIparameter(name = " ", section = "  ", description = "fixed parameter", runtimeModifiable = false)
         public int fixedValue = 2;
 
         public int internalValue = 3;
@@ -104,6 +104,8 @@ public class ParameterIntrospectionTest {
             .orElseThrow();
         assertEquals("Mode", mode.get("type"));
         assertEquals("LOW", mode.get("value"));
+        assertEquals("Selection", mode.get("displayName"));
+        assertEquals("Choices", mode.get("section"));
         assertEquals("mode parameter", mode.get("description"));
         assertTrue((Boolean) mode.get("runtimeModifiable"));
         assertEquals(List.of("LOW", "HIGH"), mode.get("options"));
@@ -112,6 +114,8 @@ public class ParameterIntrospectionTest {
             .filter(p -> p.get("name").equals("fixedValue"))
             .findFirst()
             .orElseThrow();
+        assertFalse(fixed.containsKey("displayName"));
+        assertFalse(fixed.containsKey("section"));
         assertFalse((Boolean) fixed.get("runtimeModifiable"));
         assertFalse(params.stream().anyMatch(p -> p.get("name").equals("internalValue")));
         assertFalse(params.stream().anyMatch(p -> p.get("name").equals("unsupported")));

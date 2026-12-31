@@ -83,7 +83,10 @@ public final class ParameterIntrospection {
                 GUIparameter annotation = field.getAnnotation(GUIparameter.class);
                 try {
                     Map<String, Object> paramInfo = new HashMap<>();
+                    // Keep the unique binding key even when several fields share a caption.
                     paramInfo.put("name", field.getName());
+                    if (!annotation.name().isBlank()) paramInfo.put("displayName", annotation.name().strip());
+                    if (!annotation.section().isBlank()) paramInfo.put("section", annotation.section().strip());
                     paramInfo.put("type", field.getType().getSimpleName());
                     Object value = field.get(target);
                     // JSON numbers would lose long precision in browser Number values.
