@@ -9,11 +9,18 @@ import microsim.gui.plot.ScatterplotSimulationPlotterRefreshable;
 import microsim.gui.space.LayeredSurfaceFrame;
 import microsim.gui.plot.Weighted_PyramidPlotter;
 
+import org.jfree.chart.axis.NumberAxis;
+import org.jfree.chart.axis.NumberTickUnitSource;
+import org.jfree.chart.plot.XYPlot;
+import org.jfree.chart.renderer.xy.XYLineAndShapeRenderer;
 import org.jfree.data.xy.XYSeriesCollection;
 import org.jfree.data.xy.XYSeries;
 
 import javax.swing.JInternalFrame;
+import java.awt.BasicStroke;
 import java.awt.Color;
+import java.awt.geom.Ellipse2D;
+import java.awt.geom.Rectangle2D;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.*;
@@ -66,6 +73,29 @@ public class ChartProcessors {
     // ===== Processor Implementations =====
 
     static class TimeSeriesProcessor implements ChartProcessor {
+        // Use only settings from the chart. Series captions may be translated or user-defined.
+        private static void copyStyle(XYLineAndShapeRenderer renderer, int index, Map<String, Object> series) {
+            if (renderer == null) return;
+            var style = new HashMap<String, Object>();
+            var stroke = renderer.getSeriesStroke(index);
+            if (stroke == null) stroke = renderer.getDefaultStroke();
+            if (stroke instanceof BasicStroke line && line.getDashArray() != null) {
+                style.put("dash", line.getDashArray());
+            }
+            if (renderer.getSeriesPaint(index) instanceof Color color) {
+                style.put("color", String.format(Locale.ROOT, "#%06x", color.getRGB() & 0xffffff));
+            }
+            // Do not invent markers for the unstyled addSource overload.
+            var shape = renderer.getSeriesShape(index);
+            if (shape != null && renderer.getItemShapeVisible(index, 0)) {
+                if (shape instanceof Ellipse2D) style.put("marker", "circle");
+                if (shape instanceof Rectangle2D) style.put("marker", "square");
+                if (style.containsKey("marker")) style.put("filled", renderer.getItemShapeFilled(index, 0));
+            }
+            if (!style.isEmpty()) series.put("style", style);
+        }
+
+
         @Override
         public boolean canProcess(JInternalFrame frame) {
             return frame instanceof TimeSeriesSimulationPlotter;
@@ -85,32 +115,32 @@ public class ChartProcessors {
             boolean isIncremental = seriesAllSameLength(dataset);
             chartInfo.put("isIncremental", isIncremental);
             
-            // Get axis titles from plot field (optional metadata: empty string if missing)
-            String yAxisTitle = "";
-            String xAxisTitle = "";
+            chartInfo.put("xAxisTitle", "");
+            chartInfo.put("yAxisTitle", "");
+            XYLineAndShapeRenderer renderer = null;
             Field plotField = findFieldInHierarchyOrNull(plotter.getClass(), "plot");
-            if (plotField != null) {
-                plotField.setAccessible(true);
-                org.jfree.chart.plot.XYPlot plot = (org.jfree.chart.plot.XYPlot) plotField.get(plotter);
-                if (plot != null) {
-                    if (plot.getRangeAxis() != null) {
-                        yAxisTitle = plot.getRangeAxis().getLabel();
-                    }
-                    if (plot.getDomainAxis() != null) {
-                        xAxisTitle = plot.getDomainAxis().getLabel();
-                    }
+            XYPlot plot = plotField == null ? null : (XYPlot) plotField.get(plotter);
+            if (plot != null) {
+                if (plot.getRenderer() instanceof XYLineAndShapeRenderer lines) renderer = lines;
+                if (plot.getRangeAxis() != null) chartInfo.put("yAxisTitle", plot.getRangeAxis().getLabel());
+                if (plot.getDomainAxis() != null) chartInfo.put("xAxisTitle", plot.getDomainAxis().getLabel());
+                // A standard integer tick source rounds a half-unit up to one. The normal
+                // continuous source permits 0.5. No model name or sampled X values are needed.
+                if (plot.getDomainAxis() instanceof NumberAxis axis
+                        && axis.getStandardTickUnits() instanceof NumberTickUnitSource units
+                        && units.getCeilingTickUnit(0.5).getSize() == 1.0) {
+                    chartInfo.put("integerXTicks", true);
                 }
             }
-            chartInfo.put("yAxisTitle", yAxisTitle);
-            chartInfo.put("xAxisTitle", xAxisTitle);
-            
+
             List<Map<String, Object>> seriesList = new ArrayList<>();
             int maxItemCount = 0;
             for (int i = 0; i < dataset.getSeriesCount(); i++) {
                 XYSeries series = dataset.getSeries(i);
                 Map<String, Object> seriesInfo = new HashMap<>();
                 seriesInfo.put("name", series.getKey().toString());
-                
+                copyStyle(renderer, i, seriesInfo);
+
                 int itemCount = series.getItemCount();
                 if (itemCount > maxItemCount) maxItemCount = itemCount;
                 int startIdx = isIncremental ? Math.max(0, Math.min(sinceIndex, itemCount)) : 0;
