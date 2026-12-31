@@ -398,17 +398,10 @@ public class Weighted_PyramidPlotter extends JInternalFrame implements EventList
         // found in the data
         // *Note: do we want this done in every repetition, or should we save to "this"?
         if (this.groupNames == null || this.groupRanges == null) {
-            int min = (int) Math.min(Arrays.stream(vals[0]).min().orElse(0), Arrays.stream(vals[1]).min().orElse(0)); // if
-                                                                                                                      // there
-                                                                                                                      // is
-                                                                                                                      // no
-                                                                                                                      // data,
-                                                                                                                      // set
-                                                                                                                      // min
-                                                                                                                      // to
-                                                                                                                      // 0
-            int max = (int) Math.min(Arrays.stream(vals[0]).max().orElse(100),
-                    Arrays.stream(vals[1]).max().orElse(100)); // if there is no data, set max to 100
+            // Only use the default range when both sides are empty.
+            var range = DoubleStream.concat(Arrays.stream(leftVals), Arrays.stream(rightVals)).summaryStatistics();
+            int min = range.getCount() == 0 ? 0 : (int) range.getMin();
+            int max = range.getCount() == 0 ? 100 : (int) range.getMax();
             // Create the groups based on the range, and save them to the local variables
             GroupDetails gd = makeGroupsFromRange(min, max, 1, true, yaxisFormat);
             groupNames = gd.groupNames;
