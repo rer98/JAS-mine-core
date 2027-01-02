@@ -18,10 +18,10 @@ public final class StartupUploads {
     public static void store(Path root, String relative, InputStream body, long fileLimit,
             long totalLimit, long freeReserve, java.util.function.Consumer<Path> validate) throws IOException {
         Files.createDirectories(root);
-        if (relative == null || relative.isBlank()) throw new IllegalArgumentException("Missing candidate file path");
+        if (relative == null || relative.isBlank()) throw new StartupErrors.Input("Missing candidate file path");
         var resolved = InputFileUtils.resolveInputPath(root.toFile(), relative);
         if (resolved == null || relative == null || relative.isBlank())
-            throw new IllegalArgumentException("Invalid candidate file path");
+            throw new StartupErrors.Input("Invalid candidate file path");
         Path target = resolved.toPath();
         Files.createDirectories(target.getParent());
         long used;
@@ -50,7 +50,7 @@ public final class StartupUploads {
                     if (count > available) throw new UploadLimits.LimitException(limitStatus, "Upload exceeds file, candidate-storage or free-space limit; existing candidate retained.");
                     out.write(buffer, 0, n);
                 }
-                if (count == 0) throw new IOException("Empty uploads are not accepted");
+                if (count == 0) throw new StartupErrors.FileProblem("Empty uploads are not accepted");
             }
             WorkbookBudget.validate(temp, target.getFileName().toString());
             validate.accept(temp);

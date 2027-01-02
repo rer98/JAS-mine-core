@@ -21,14 +21,14 @@ public final class WorkbookBudget {
         try (var input = Files.newInputStream(path)) { signature = input.readNBytes(8); }
         if (java.util.Arrays.equals(signature, new byte[] {(byte)0xd0,(byte)0xcf,0x11,(byte)0xe0,(byte)0xa1,(byte)0xb1,0x1a,(byte)0xe1})) return;
         if (signature.length < 4 || signature[0] != 'P' || signature[1] != 'K' || signature[2] != 3 || signature[3] != 4)
-            throw new IOException("Unsupported Excel file format");
+            throw new StartupErrors.FileProblem("Unsupported Excel file format");
         long[] total = {0};
         long[] cells = {0};
         int entries = 0;
         try (var zip = new ZipInputStream(Files.newInputStream(path))) {
             byte[] buffer = new byte[65536];
             for (ZipEntry entry; (entry = zip.getNextEntry()) != null;) {
-                if (++entries > 1024) throw new IOException("Workbook has too many archive entries");
+                if (++entries > 1024) throw new StartupErrors.FileProblem("Workbook has too many archive entries");
                 var limited = new FilterInputStream(zip) {
                     @Override public void close() {}
                     @Override public int read() throws IOException { int b=in.read(); if(b>=0) count(1); return b; }
@@ -57,12 +57,14 @@ public final class WorkbookBudget {
                             }
                         });
                     } catch (javax.xml.parsers.ParserConfigurationException | org.xml.sax.SAXException e) {
-                        throw new IOException("Workbook XML is invalid or exceeds structural limits",e);
+                        throw new StartupErrors.FileProblem("Workbook XML is invalid or exceeds structural limits",e);
                     }
                 }
                 while (limited.read(buffer) != -1) { /* Count all remaining entry bytes. */ }
             }
+        } catch (ZipException | EOFException invalid) {
+            throw new StartupErrors.FileProblem("Choose a readable Excel workbook.", invalid);
         }
-        if (entries == 0) throw new IOException("Invalid XLSX archive");
+        if (entries == 0) throw new StartupErrors.FileProblem("Invalid XLSX archive");
     }
 }

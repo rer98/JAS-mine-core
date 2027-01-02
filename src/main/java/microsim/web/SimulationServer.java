@@ -18,6 +18,7 @@ import microsim.engine.SimulationManager;
 import microsim.event.SystemEventType;
 import microsim.gui.GuiUtils;
 import microsim.web.server.ApiErrors;
+import microsim.web.server.StartupErrors;
 import microsim.web.server.HardResetAuth;
 import microsim.web.server.ChartResponseUtils;
 import microsim.web.server.DataTokenAuth;
@@ -83,7 +84,7 @@ public class SimulationServer {
 
     /** Register before main; models without startup choices retain their existing flow. */
     public static void setStartupProvider(microsim.web.server.WebStartupProvider provider) {
-        startupSession = new microsim.web.server.WebStartupSession(provider);
+        startupSession = new microsim.web.server.WebStartupSession(provider, DIAGNOSTIC_SINK);
     }
 
     // Configuration loaded from properties
@@ -378,33 +379,9 @@ public class SimulationServer {
             config.routes.get("/simulation/build-progress", ctx -> ctx.json(buildQueue == null
                     ? Map.of("phase", "unsupported") : buildQueue.progress()));
             config.routes.post("/simulation/build-decision", SimulationServer::handleBuildDecision);
-            config.routes.get("/simulation/startup", ctx -> {
-                if (requireDataToken(ctx)) {
-                    var status = startupSession == null ? Map.<String,Object>of("supported", false) : startupSession.status();
-                    if ("ready".equals(status.get("state")) && Boolean.FALSE.equals(status.get("locked"))) cachedParameters = null;
-                    ctx.json(status);
-                }
-            });
-            config.routes.post("/simulation/startup/discard-uploads", ctx -> {
-                if (!requireDataToken(ctx)) return;
-                if (startupSession == null) { ApiErrors.jsonError(ctx, 404, "No model startup choices"); return; }
-                if (!lock.writeLock().tryLock()) { ApiErrors.jsonError(ctx, 409, "Model is busy"); return; }
-                try { startupSession.discardUploads(); ctx.json(Map.of("status", "discarded")); }
-                catch (Exception e) { ApiErrors.jsonError(ctx, 400, e.getMessage()); }
-                finally { lock.writeLock().unlock(); }
-            });
-            config.routes.post("/simulation/startup/upload", ctx -> {
-                if (!requireDataToken(ctx)) return;
-                if (startupSession == null) { ApiErrors.jsonError(ctx, 404, "No model startup choices"); return; }
-                if (!lock.writeLock().tryLock()) { ApiErrors.jsonError(ctx, 409, "Model is busy"); return; }
-                try (var body = microsim.web.server.UploadLimits.bounded(ctx.bodyInputStream())) {
-                    startupSession.upload(ctx.queryParam("path"), body);
-                    cachedParameters = null;
-                    ctx.json(Map.of("status", "uploaded"));
-                } catch (microsim.web.server.UploadLimits.LimitException e) { ApiErrors.jsonError(ctx, e.status, e.getMessage()); }
-                catch (Exception e) { ApiErrors.jsonError(ctx, 400, e.getMessage()); }
-                finally { lock.writeLock().unlock(); }
-            });
+            config.routes.get("/simulation/startup", SimulationServer::handleStartupStatus);
+            config.routes.post("/simulation/startup/discard-uploads", SimulationServer::handleStartupDiscard);
+            config.routes.post("/simulation/startup/upload", SimulationServer::handleStartupUpload);
             config.routes.post("/simulation/startup/review", ctx -> handleStartup(ctx, false));
             config.routes.post("/simulation/startup/confirm", ctx -> handleStartup(ctx, true));
             config.routes.post("/simulation/start", SimulationServer::handleStart);
@@ -906,6 +883,36 @@ public class SimulationServer {
         finally { lock.writeLock().unlock(); }
     }
 
+    private static void handleStartupStatus(Context ctx) {
+        if (!requireDataToken(ctx)) return;
+        try {
+            var status = startupSession == null ? Map.<String,Object>of("supported", false) : startupSession.status();
+            if ("ready".equals(status.get("state")) && Boolean.FALSE.equals(status.get("locked"))) cachedParameters = null;
+            ctx.json(status);
+        } catch (Exception e) { StartupErrors.respond(ctx, 409, e, DIAGNOSTIC_SINK); }
+    }
+
+    private static void handleStartupDiscard(Context ctx) {
+        if (!requireDataToken(ctx)) return;
+        if (startupSession == null) { ApiErrors.jsonError(ctx, 404, "No model startup choices"); return; }
+        if (!lock.writeLock().tryLock()) { ApiErrors.jsonError(ctx, 409, "Model is busy"); return; }
+        try { startupSession.discardUploads(); ctx.json(Map.of("status", "discarded")); }
+        catch (Exception e) { StartupErrors.respond(ctx, 400, e, DIAGNOSTIC_SINK); }
+        finally { lock.writeLock().unlock(); }
+    }
+
+    private static void handleStartupUpload(Context ctx) {
+        if (!requireDataToken(ctx)) return;
+        if (startupSession == null) { ApiErrors.jsonError(ctx, 404, "No model startup choices"); return; }
+        if (!lock.writeLock().tryLock()) { ApiErrors.jsonError(ctx, 409, "Model is busy"); return; }
+        try (var body = microsim.web.server.UploadLimits.bounded(ctx.bodyInputStream())) {
+            startupSession.upload(ctx.queryParam("path"), body);
+            cachedParameters = null;
+            ctx.json(Map.of("status", "uploaded"));
+        } catch (Exception e) { StartupErrors.respond(ctx, 400, e, DIAGNOSTIC_SINK); }
+        finally { lock.writeLock().unlock(); }
+    }
+
     private static void handleStartup(Context ctx, boolean confirm) {
         if (!requireDataToken(ctx)) return;
         if (startupSession == null) { ApiErrors.jsonError(ctx, 404, "No model startup choices"); return; }
@@ -915,24 +922,30 @@ public class SimulationServer {
                 ApiErrors.jsonError(ctx, 409, "A Build is pending. Cancel it before changing the session.");
                 return;
             }
-            Map<?, ?> body = ctx.bodyAsClass(Map.class);
+            Map<?, ?> body;
+            try { body = ctx.bodyAsClass(Map.class); }
+            catch (Exception invalid) {
+                ApiErrors.jsonError(ctx, 400, "Invalid startup request. Review your choices and retry.");
+                return;
+            }
+            if (body == null) throw new StartupErrors.Input("Missing startup request");
             if (confirm) {
-                if (!(body.get("token") instanceof String token)) throw new IllegalArgumentException("Missing review token");
+                if (!(body.get("token") instanceof String token)) throw new StartupErrors.Input("Missing review token");
                 startupSession.confirm(token, task -> Thread.ofPlatform().daemon().name("model-startup").start(task),
                         lock.writeLock(), SimulationServer::addLogMessage);
                 ctx.json(Map.of("state", "preparing"));
             } else {
-                if (!(body.get("choices") instanceof Map<?, ?> supplied)) throw new IllegalArgumentException("Missing choices");
+                if (!(body.get("choices") instanceof Map<?, ?> supplied)) throw new StartupErrors.Input("Missing choices");
                 Map<String, Object> choices = new LinkedHashMap<>();
                 for (var entry : supplied.entrySet()) {
                     if (!(entry.getKey() instanceof String key))
-                        throw new IllegalArgumentException("Expected named startup choices");
+                        throw new StartupErrors.Input("Expected named startup choices");
                     choices.put(key, entry.getValue());
                 }
                 cachedParameters = null;
                 ctx.json(startupSession.review(choices));
             }
-        } catch (Exception e) { ApiErrors.jsonError(ctx, 409, e.getMessage()); }
+        } catch (Exception e) { StartupErrors.respond(ctx, 409, e, DIAGNOSTIC_SINK); }
         finally { lock.writeLock().unlock(); }
     }
 
@@ -979,7 +992,7 @@ public class SimulationServer {
             catch (IllegalStateException e) { ApiErrors.jsonError(ctx, 507, e.getMessage()); return; }
             if (startupSession != null) {
                 try { startupSession.requireReady(); }
-                catch (Exception e) { ApiErrors.jsonError(ctx, 409, e.getMessage()); return; }
+                catch (Exception e) { StartupErrors.respond(ctx, 409, e, DIAGNOSTIC_SINK); return; }
             }
             // startMemoryMonitor();
 
@@ -1009,6 +1022,11 @@ public class SimulationServer {
                     validator.validateWebBuildParameters(params);
                 } catch (IllegalArgumentException e) {
                     ctx.status(400).json(Map.of("code", "parameter_validation_rejected", "error", e.getMessage()));
+                    return;
+                } catch (RuntimeException e) {
+                    // Some providers recheck their prepared inputs during parameter validation.
+                    if (startupSession == null) throw e;
+                    StartupErrors.respond(ctx, 409, e, DIAGNOSTIC_SINK);
                     return;
                 }
             }

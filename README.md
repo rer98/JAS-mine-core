@@ -93,6 +93,21 @@ Register it before starting the web server. The consumer runs on the
 engine thread or on the caller of Step. It must return immediately.
 A consumer exception leaves the completion record and flag intact.
 
+### Reporting startup failures
+
+A `WebStartupProvider` can give the session owner specific advice through
+`StartupErrors.Input` for a rejected choice or `StartupErrors.FileProblem`
+for a checked input error. Use a verified location and a correction, for
+example `throw new StartupErrors.Input("Choose a whole start year.");`
+Keep any technical cause separate from the advice. The progress callback
+also writes to the user's console, so send only intended progress messages.
+
+The startup handlers show a reference for unexpected exceptions. The
+private server stream records the reference and exception type. The
+browser status and console use the same reference for a failed background
+step. When upgrading an existing provider, review exceptions deliberately
+intended for users. Ordinary Java exceptions now use the general response.
+
 ### Serving completed results
 
 Launchers can register a `SimulationServer.RunResults` provider before

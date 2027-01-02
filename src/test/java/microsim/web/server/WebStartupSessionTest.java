@@ -5,6 +5,8 @@
 package microsim.web.server;
 
 import org.junit.jupiter.api.Test;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
 import java.util.*;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
@@ -17,7 +19,7 @@ class WebStartupSessionTest {
         public Map<String, Object> review(Map<String, Boolean> choices) { return Map.of("version", version); }
         public void prepare(Map<String, Boolean> choices, Consumer<String> progress) {
             writes++; progress.accept("working");
-            if (fail) throw new IllegalStateException("import failed");
+            if (fail) throw new StartupErrors.Input("import failed");
             ready = true;
         }
         public void validateBuild() { if (!ready) throw new IllegalStateException("not ready"); }
@@ -75,5 +77,49 @@ class WebStartupSessionTest {
         assertThrows(IllegalStateException.class, () -> session.upload("file", java.io.InputStream.nullInputStream()));
         jobs.getFirst().run(); session.buildStarting();
         assertThrows(IllegalStateException.class, () -> session.upload("file", java.io.InputStream.nullInputStream()));
+    }
+
+    @Test void unexpectedWorkerFailureUsesOneReferenceAcrossStatusConsoleAndDiagnostics() throws Exception {
+        var p = new Provider() {
+            @Override public void prepare(Map<String,Boolean> choices, Consumer<String> progress) {
+                progress.accept("Validating");
+                throw new IllegalStateException("private SQL", new StartupErrors.Input("private nested text"));
+            }
+        };
+        var output = new ByteArrayOutputStream();
+        var session = new WebStartupSession(p, new PrintStream(output));
+        var console = new ArrayList<String>();
+        session.confirm((String) session.review(Map.of()).get("token"), Runnable::run, new ReentrantLock(), console::add);
+        var status = session.status();
+        assertEquals("failed", status.get("state"));
+        String message = (String) status.get("message");
+        String id = UUID.fromString(message.substring(message.lastIndexOf(' ') + 1)).toString();
+        assertEquals(List.of("Validating", "Startup failed: " + message), console);
+        assertEquals(status, session.status());
+        assertTrue(output.toString().contains(id));
+        assertTrue(SafeDiagnostics.snapshot().toString().contains(id));
+        assertFalse((status.toString() + console + output).contains("private"));
+        assertThrows(IllegalStateException.class, session::requireReady);
+    }
+
+    @Test void badReadyCheckIsReportedOnceAndRequiresAnotherReview() throws Exception {
+        var p = new Provider() {
+            @Override public void validateBuild() {
+                if (fail) throw new IllegalArgumentException("private database location");
+                super.validateBuild();
+            }
+        };
+        var session = new WebStartupSession(p);
+        session.confirm((String) session.review(Map.of()).get("token"), Runnable::run, new ReentrantLock(), s -> {});
+        p.fail = true;
+        var status = session.status();
+        assertEquals("required", status.get("state"));
+        assertFalse(status.toString().contains("private"));
+        assertTrue(status.get("message").toString().contains("reference"));
+        assertEquals(status, session.status());
+        assertThrows(IllegalStateException.class, session::requireReady);
+        p.fail = false;
+        session.confirm((String) session.review(Map.of()).get("token"), Runnable::run, new ReentrantLock(), s -> {});
+        session.requireReady();
     }
 }
